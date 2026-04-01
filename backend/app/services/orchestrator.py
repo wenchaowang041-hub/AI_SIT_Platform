@@ -9,6 +9,9 @@ from sqlalchemy.orm import Session
 
 from app.adapters.fio_adapter import FioAdapter
 from app.collectors.ipmi_collector import IpmiCollector
+from app.core.config import get_settings
+from app.core.context import bind_task_id, reset_context
+from app.core.exceptions import NonRecoverableTaskError, TaskTimeoutError
 from app.db.models import AnalysisReport, CollectedMetric, FinalVerdict, StepStatus, Task, TaskStatus, TaskStep
 from app.services.analysis_service import AnalysisService
 from app.services.artifact_service import ArtifactService
@@ -24,7 +27,7 @@ class TaskOrchestrator:
         TaskStatus.collecting: {TaskStatus.analyzing, TaskStatus.failed},
         TaskStatus.analyzing: {TaskStatus.done, TaskStatus.failed},
         TaskStatus.done: set(),
-        TaskStatus.failed: set(),
+        TaskStatus.failed: {TaskStatus.running},
     }
 
     def __init__(
@@ -39,22 +42,30 @@ class TaskOrchestrator:
         self.analysis_service = analysis_service or AnalysisService()
         self.report_service = report_service or ReportService(self.artifact_service)
         self.fio_adapter = FioAdapter(self.artifact_service)
+        self.settings = get_settings()
 
     def run(self, task_id: UUID) -> dict:
+        token = bind_task_id(str(task_id))
         task = self._get_task(task_id)
         collector = IpmiCollector(task_id=task.id, scenario=task.scenario_json, artifact_service=self.artifact_service)
+        execution_result: dict | None = None
         try:
+            logger.info("Task orchestration started")
             self._transition(task, TaskStatus.running)
             self._upsert_step(task.id, "fio_run", "adapter", StepStatus.running)
             execution_result = asyncio.run(self._run_with_collector(task, collector))
+            logger.info("fio execution completed with status=%s", execution_result.get("status"))
 
-            self._complete_step(
-                task.id,
-                "fio_run",
-                StepStatus.done,
-                execution_result.get("raw_log_path"),
-                execution_result,
-            )
+            step_status = StepStatus.done if execution_result.get("status") == "success" else StepStatus.failed
+            self._complete_step(task.id, "fio_run", step_status, execution_result.get("raw_log_path"), execution_result)
+            if execution_result.get("status") != "success":
+                if execution_result.get("timed_out"):
+                    raise TaskTimeoutError(details={"execution_result": execution_result})
+                raise NonRecoverableTaskError(
+                    "Adapter execution failed",
+                    details={"execution_result": execution_result},
+                )
+
             self._transition(task, TaskStatus.collecting)
 
             collector_summary = collector.summary()
@@ -86,53 +97,64 @@ class TaskOrchestrator:
             self.db.commit()
 
             self._save_analysis_report(task.id, analysis_result)
+            logger.info("Task orchestration completed successfully")
             return final_result
         except Exception as exc:
             logger.exception("Task execution failed: %s", exc)
             task.status = TaskStatus.failed
             task.final_verdict = FinalVerdict.fail
-            task.final_result_json = {"error": str(exc)}
+            task.final_result_json = {
+                "error": str(exc),
+                "execution_result": execution_result,
+            }
             task.finished_at = datetime.now(UTC)
             self.db.commit()
             raise
+        finally:
+            reset_context(token)
 
     def reanalyze(self, task_id: UUID) -> dict:
-        task = self._get_task(task_id)
-        if not task.final_result_json:
-            raise ValueError("Task has no existing result to reanalyze")
+        token = bind_task_id(str(task_id))
+        try:
+            task = self._get_task(task_id)
+            if not task.final_result_json:
+                raise ValueError("Task has no existing result to reanalyze")
 
-        execution_result = task.final_result_json.get("execution_result", {})
-        collector_summary = task.final_result_json.get("collector_summary", {})
+            execution_result = task.final_result_json.get("execution_result", {})
+            collector_summary = task.final_result_json.get("collector_summary", {})
 
-        task.status = TaskStatus.analyzing
-        self.db.commit()
+            task.status = TaskStatus.analyzing
+            self.db.commit()
 
-        analysis_result = self.analysis_service.analyze(self._task_meta(task), execution_result, collector_summary)
-        report_paths = self.report_service.generate(
-            task_id=task.id,
-            task_meta=self._task_meta(task),
-            execution_result=execution_result,
-            collector_summary=collector_summary,
-            analysis_result=analysis_result,
-        )
+            analysis_result = self.analysis_service.analyze(self._task_meta(task), execution_result, collector_summary)
+            report_paths = self.report_service.generate(
+                task_id=task.id,
+                task_meta=self._task_meta(task),
+                execution_result=execution_result,
+                collector_summary=collector_summary,
+                analysis_result=analysis_result,
+            )
 
-        task.final_result_json["analysis_result"] = analysis_result
-        task.final_result_json["report_paths"] = report_paths
-        task.final_verdict = self._map_verdict(analysis_result["verdict"])
-        task.status = TaskStatus.done
-        task.finished_at = datetime.now(UTC)
-        self.db.commit()
+            task.final_result_json["analysis_result"] = analysis_result
+            task.final_result_json["report_paths"] = report_paths
+            task.final_verdict = self._map_verdict(analysis_result["verdict"])
+            task.status = TaskStatus.done
+            task.finished_at = datetime.now(UTC)
+            self.db.commit()
 
-        self._save_analysis_report(task.id, analysis_result)
-        return task.final_result_json
+            self._save_analysis_report(task.id, analysis_result)
+            return task.final_result_json
+        finally:
+            reset_context(token)
 
     async def _run_with_collector(self, task: Task, collector: IpmiCollector) -> dict:
         await collector.start()
         try:
             fio_config = task.scenario_json.get("fio", {})
+            timeout_sec = self._resolve_fio_timeout(task.scenario_json, fio_config)
             return await asyncio.to_thread(
                 self.fio_adapter.execute,
-                {**fio_config, "task_id": str(task.id)},
+                {**fio_config, "task_id": str(task.id), "timeout_sec": timeout_sec},
             )
         finally:
             await collector.stop()
@@ -140,6 +162,7 @@ class TaskOrchestrator:
     def _transition(self, task: Task, target_status: TaskStatus) -> None:
         if target_status not in self.allowed_transitions[task.status]:
             raise ValueError(f"Invalid transition from {task.status} to {target_status}")
+        logger.info("Task status transition: %s -> %s", task.status.value, target_status.value)
         task.status = target_status
         if target_status == TaskStatus.running and task.started_at is None:
             task.started_at = datetime.now(UTC)
@@ -202,11 +225,23 @@ class TaskOrchestrator:
                     "next_actions": analysis_result["next_actions"],
                 },
                 root_cause_json={"candidates": analysis_result["root_cause_candidates"]},
+                anomalies_json={"items": analysis_result["anomalies"]},
+                root_cause_candidates_json={"items": analysis_result["root_cause_candidates"]},
+                next_actions_json={"items": analysis_result["next_actions"]},
                 bug_draft_md=self._build_bug_draft(analysis_result),
                 model_name="rule-engine",
+                rule_engine_version=self.analysis_service.rule_engine.version,
             )
         )
         self.db.commit()
+
+    def _resolve_fio_timeout(self, scenario: dict, fio_config: dict) -> int:
+        if "fio_timeout_sec" in scenario:
+            return int(scenario["fio_timeout_sec"])
+        runtime = int(fio_config.get("runtime", 0))
+        if runtime > 0:
+            return runtime + 30
+        return self.settings.command_timeout_sec
 
     @staticmethod
     def _build_bug_draft(analysis_result: dict) -> str:

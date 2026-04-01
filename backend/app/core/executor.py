@@ -2,10 +2,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
+import logging
 from subprocess import CompletedProcess, TimeoutExpired, run
 from typing import Mapping, Sequence
 
 from app.core.config import get_settings
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -33,18 +36,21 @@ class CommandExecutor:
         timeout_sec: int | None = None,
         env: Mapping[str, str] | None = None,
     ) -> CommandResult:
+        effective_timeout = timeout_sec or self.timeout_sec
         started_at = datetime.now(UTC)
+        logger.info("Executing command: %s", " ".join(command))
         try:
             completed: CompletedProcess[str] = run(
                 list(command),
                 capture_output=True,
                 text=True,
                 check=False,
-                timeout=timeout_sec or self.timeout_sec,
+                timeout=effective_timeout,
                 env=dict(env) if env else None,
             )
         except FileNotFoundError as exc:
             finished_at = datetime.now(UTC)
+            logger.error("Command not found: %s", command[0])
             return CommandResult(
                 command=list(command),
                 return_code=127,
@@ -55,15 +61,17 @@ class CommandExecutor:
             )
         except TimeoutExpired as exc:
             finished_at = datetime.now(UTC)
+            logger.warning("Command timed out after %s seconds: %s", effective_timeout, " ".join(command))
             return CommandResult(
                 command=list(command),
                 return_code=124,
                 stdout=exc.stdout or "",
-                stderr=exc.stderr or f"Command timed out after {timeout_sec or self.timeout_sec} seconds",
+                stderr=exc.stderr or f"Command timed out after {effective_timeout} seconds",
                 started_at=started_at,
                 finished_at=finished_at,
             )
         finished_at = datetime.now(UTC)
+        logger.info("Command finished with return code %s: %s", completed.returncode, " ".join(command))
         return CommandResult(
             command=list(command),
             return_code=completed.returncode,

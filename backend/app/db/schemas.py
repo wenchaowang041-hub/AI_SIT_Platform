@@ -28,6 +28,59 @@ class TaskListItem(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class TaskMetricsSummary(BaseModel):
+    total_count: int
+    by_source: dict[str, int] = Field(default_factory=dict)
+    latest_metric_at: datetime | None = None
+    max_temperature_c: float | None = None
+    new_sel_event_count: int = 0
+
+
+class AnalysisReportSummary(BaseModel):
+    total_reports: int
+    latest_report_id: int | None = None
+    latest_verdict: str | None = None
+    latest_created_at: datetime | None = None
+    latest_rule_engine_version: str | None = None
+
+
+class TaskArtifactsItem(BaseModel):
+    name: str
+    path: str
+    relative_path: str
+    size_bytes: int
+    modified_at: float
+
+
+class TaskArtifactsRead(BaseModel):
+    task_id: UUID
+    artifact_dir: str
+    files: list[TaskArtifactsItem] = Field(default_factory=list)
+
+
+class TaskReportContentSummary(BaseModel):
+    markdown_preview: str
+    html_preview: str
+    json_summary: dict = Field(default_factory=dict)
+
+
+class TaskReportRead(BaseModel):
+    task_id: UUID
+    status: TaskStatus
+    final_verdict: FinalVerdict
+    final_result_json: dict | None
+    report_paths: dict[str, str] = Field(default_factory=dict)
+    content_summary: TaskReportContentSummary
+    analysis_reports: list["AnalysisReportRead"]
+
+
+class TaskListRead(BaseModel):
+    items: list[TaskListItem]
+    page: int
+    page_size: int
+    total: int
+
+
 class TaskStepRead(BaseModel):
     id: int
     step_name: str
@@ -45,8 +98,12 @@ class AnalysisReportRead(BaseModel):
     id: int
     summary_json: dict
     root_cause_json: dict
+    anomalies_json: dict
+    root_cause_candidates_json: dict
+    next_actions_json: dict
     bug_draft_md: str
     model_name: str
+    rule_engine_version: str
     created_at: datetime
 
     model_config = {"from_attributes": True}
@@ -67,19 +124,17 @@ class TaskDetailRead(BaseModel):
     started_at: datetime | None
     finished_at: datetime | None
     steps: list[TaskStepRead] = Field(default_factory=list)
+    metrics_summary: TaskMetricsSummary
+    analysis_report_summary: AnalysisReportSummary
+    report_paths: dict[str, str] = Field(default_factory=dict)
     analysis_reports: list[AnalysisReportRead] = Field(default_factory=list)
 
     model_config = {"from_attributes": True}
 
 
-class TaskReportRead(BaseModel):
-    task_id: UUID
-    status: TaskStatus
-    final_verdict: FinalVerdict
-    final_result_json: dict | None
-    analysis_reports: list[AnalysisReportRead]
-
-
 class ReanalyzeResponse(BaseModel):
     task_id: UUID
     queued: bool
+
+
+TaskReportRead.model_rebuild()

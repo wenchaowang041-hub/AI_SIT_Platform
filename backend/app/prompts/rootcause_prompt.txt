@@ -1,0 +1,4 @@
+Given task metadata, execution result, collector summary, and rule results,
+produce root-cause oriented reasoning as JSON.
+Keep evidence separate from inference.
+When information is insufficient, populate the unknown field.

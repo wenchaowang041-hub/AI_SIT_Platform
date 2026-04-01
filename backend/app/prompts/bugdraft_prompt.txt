@@ -1,0 +1,3 @@
+Generate a concise bug ticket draft in JSON.
+Include title, summary, evidence, suspected component, and next actions.
+The output must remain machine-readable JSON content.

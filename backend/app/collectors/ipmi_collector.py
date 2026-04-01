@@ -3,12 +3,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from datetime import UTC, datetime
+import logging
 from typing import Any
 from uuid import UUID
 
 from app.adapters.ipmi_adapter import IpmiAdapter
 from app.collectors.base import BaseCollector
+from app.core.config import get_settings
 from app.services.artifact_service import ArtifactService
+
+logger = logging.getLogger(__name__)
 
 
 class IpmiCollector(BaseCollector):
@@ -27,11 +31,13 @@ class IpmiCollector(BaseCollector):
         self._sensor_samples: list[dict[str, Any]] = []
         self._sel_snapshots: list[dict[str, Any]] = []
         self._seen_sel_keys: set[str] = set()
+        self._stop_timeout_sec = get_settings().collector_stop_timeout_sec
 
     async def start(self) -> None:
         collectors = self.scenario.get("collectors", {})
         sensor_interval = int(collectors.get("ipmi_sensor_interval_sec", 10))
         sel_interval = int(collectors.get("ipmi_sel_interval_sec", 30))
+        logger.info("Starting IPMI collector sensor_interval=%s sel_interval=%s", sensor_interval, sel_interval)
         self._tasks = [
             asyncio.create_task(self._poll_sensors(sensor_interval), name="ipmi_sensor_collector"),
             asyncio.create_task(self._poll_sel(sel_interval), name="ipmi_sel_collector"),
@@ -41,10 +47,12 @@ class IpmiCollector(BaseCollector):
         self._stop_event.set()
         for task in self._tasks:
             task.cancel()
-        for task in self._tasks:
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+        try:
+            await asyncio.wait_for(self._wait_for_tasks(), timeout=self._stop_timeout_sec)
+        except asyncio.TimeoutError:
+            logger.warning("Collector stop exceeded timeout=%s seconds", self._stop_timeout_sec)
         self.artifact_service.write_json(self.task_id, "ipmi_collector.summary.json", self.summary())
+        logger.info("IPMI collector stopped")
 
     def summary(self) -> dict[str, Any]:
         temperatures = [
@@ -107,3 +115,8 @@ class IpmiCollector(BaseCollector):
             self._seen_sel_keys.add(raw)
             snapshots.append({"ts": datetime.now(UTC).isoformat(), "raw": raw, "is_new": is_new})
         return snapshots
+
+    async def _wait_for_tasks(self) -> None:
+        for task in self._tasks:
+            with contextlib.suppress(asyncio.CancelledError):
+                await task

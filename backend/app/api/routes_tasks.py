@@ -1,3 +1,4 @@
+from datetime import datetime
 from uuid import UUID
 
 from celery.exceptions import CeleryError
@@ -6,9 +7,10 @@ from sqlalchemy.orm import Session
 
 from app.db.schemas import (
     ReanalyzeResponse,
+    TaskArtifactsRead,
     TaskCreate,
     TaskDetailRead,
-    TaskListItem,
+    TaskListRead,
     TaskReportRead,
 )
 from app.db.session import get_db_session
@@ -35,12 +37,26 @@ def create_task(
     return task_service.get_task_or_404(task.id)
 
 
-@router.get("", response_model=list[TaskListItem])
+@router.get("", response_model=TaskListRead)
 def list_tasks(
-    limit: int = Query(default=50, ge=1, le=200),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=200),
+    status_value: str | None = Query(default=None, alias="status"),
+    test_type: str | None = Query(default=None),
+    final_verdict: str | None = Query(default=None),
+    created_from: datetime | None = Query(default=None),
+    created_to: datetime | None = Query(default=None),
     db: Session = Depends(get_db_session),
-) -> list[TaskListItem]:
-    return TaskService(db).list_tasks(limit=limit)
+) -> TaskListRead:
+    return TaskService(db).list_tasks(
+        page=page,
+        page_size=page_size,
+        status_value=status_value,
+        test_type=test_type,
+        final_verdict=final_verdict,
+        created_from=created_from,
+        created_to=created_to,
+    )
 
 
 @router.get("/{task_id}", response_model=TaskDetailRead)
@@ -57,6 +73,14 @@ def get_task_report(
     db: Session = Depends(get_db_session),
 ) -> TaskReportRead:
     return TaskService(db).get_task_report_or_404(task_id)
+
+
+@router.get("/{task_id}/artifacts", response_model=TaskArtifactsRead)
+def get_task_artifacts(
+    task_id: UUID,
+    db: Session = Depends(get_db_session),
+) -> TaskArtifactsRead:
+    return TaskService(db).get_task_artifacts_or_404(task_id)
 
 
 @router.post("/{task_id}/reanalyze", response_model=ReanalyzeResponse)
